@@ -1,0 +1,11 @@
+requests>=2.31.0
+pandas>=2.0.0
+pandas-ta>=0.3.14b
+python-dotenv>=1.0.0
+websocket-client>=1.7.0
+websockets>=12.0
+colorlog>=6.8.0
+dotenv
+rich>=14.0.0
+pyfiglet
+websockets

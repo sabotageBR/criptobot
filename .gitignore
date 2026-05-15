@@ -1,0 +1,47 @@
+# ── Segredos / credenciais — NUNCA commitar ─────────────────────────────────
+.env
+.env.local
+.env.*.local
+
+# ── Ambiente Python ─────────────────────────────────────────────────────────
+venv/
+.venv/
+env/
+__pycache__/
+*.py[cod]
+*.so
+*.egg-info/
+*.dist-info/
+
+# ── Estado de runtime / dados pessoais ──────────────────────────────────────
+# Base de dados real de trading (contém histórico de compras/vendas).
+criptobot.db
+criptobot.db-journal
+criptobot.db.*.bak
+*.sqlite
+*.sqlite3
+
+# Logs do bot e do dashboard.
+criptobot.log
+criptobot.log.*
+*.log
+
+# Resultados de otimização e artefatos gerados.
+resultados_otimizacao.json
+
+# ── Editor / ferramentas locais ─────────────────────────────────────────────
+.claude/
+.idea/
+.vscode/
+*.swp
+*.swo
+.DS_Store
+
+# ── Preferências do dashboard (paleta/timeframe persistidos) ────────────────
+# Ficam em $HOME/.criptobot_dashboard.json — fora do repo. Adicionado aqui
+# por garantia caso alguém crie por engano dentro do projeto.
+.criptobot_dashboard.json
+
+# ── Outros ──────────────────────────────────────────────────────────────────
+*.pid
+*.tmp
