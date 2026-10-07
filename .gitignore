@@ -26,6 +26,10 @@ criptobot.log
 criptobot.log.*
 *.log
 
+# Trilha de auditoria de eventos (JSONL, append-only).
+criptobot-eventos.jsonl
+criptobot-eventos.jsonl.*
+
 # Resultados de otimização e artefatos gerados.
 resultados_otimizacao.json
 

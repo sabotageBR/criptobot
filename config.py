@@ -161,6 +161,13 @@ DCA_MAX_DESVIO_PM_PCT    = float(os.getenv("DCA_MAX_DESVIO_PM_PCT", "8.0"))
 # Slippage máximo aceitável em uma ordem MARKET (alerta no log).
 SLIPPAGE_MAX_ALERTA_PCT  = float(os.getenv("SLIPPAGE_MAX_ALERTA_PCT", "1.0"))
 
+# ── Auto-detecção de depósitos da Binance ────────────────────────────────────
+# A cada N ciclos o bot consulta /sapi/v1/capital/deposit/hisrec e soma
+# depósitos novos em estado.total_deposito. Default: 60 (a cada 5 min com
+# ciclo de 5s). 0 = desligado (depósitos só via registrar_deposito.py).
+VERIFICAR_DEPOSITOS_CADA_N_CICLOS = int(os.getenv("VERIFICAR_DEPOSITOS_CADA_N_CICLOS", "60"))
+
+
 # ── WebSocket (tempo real Binance) ───────────────────────────────────────────
 # Quando ativo, ticker() preferencialmente usa snapshot do stream <par>@ticker
 # (latência ~ms vs ~200ms+ da REST e SEM custar weight). Fallback automático

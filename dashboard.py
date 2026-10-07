@@ -790,6 +790,8 @@ def calcular_larguras(console: Console) -> dict[str, int]:
     half = max(30, int(w / 2) - 4)
     # row1 ratios: chart=5, orderbook=2, streak=3 (total=10)
     s1 = 5 + 2 + 3
+    # row2 ratios: analytics=3, signal=3, recent=5 (total=11)
+    s2 = 3 + 3 + 5
     return {
         "wallet":    max(80, w - 4),
         "blocos":    max(80, w - 4),    # full-width
@@ -797,9 +799,9 @@ def calcular_larguras(console: Console) -> dict[str, int]:
         "chart":     max(30, int(w * 5 / s1) - 4),
         "orderbook": max(20, int(w * 2 / s1) - 4),
         "streak":    max(20, int(w * 3 / s1) - 4),
-        "signal":    half,
-        "analytics": half,
-        "recent":    half,
+        "analytics": max(25, int(w * 3 / s2) - 4),
+        "signal":    max(25, int(w * 3 / s2) - 4),
+        "recent":    max(30, int(w * 5 / s2) - 4),
         "cotas":     half,
     }
 
@@ -871,6 +873,7 @@ def render_wallet(ctx: dict) -> Panel:
     lucro    = ctx.get("lucro_realizado", 0.0)
     bh_pct   = ctx.get("retorno_pct", 0.0)
     deposito = ctx.get("total_deposito", 0.0)
+    saque    = ctx.get("total_saque", 0.0)
     trades   = ctx.get("total_compras", 0)
     vendas   = ctx.get("total_vendas", 0)
     win_rate = ctx.get("win_rate", 0.0)
@@ -908,12 +911,39 @@ def render_wallet(ctx: dict) -> Panel:
     def col(label_text: Text, big: Text) -> Group:
         return Group(label_text, big)
 
+    # ── Cor do SALDO TOTAL conforme P&L real vs TOTAL DEPÓSITO ─────────────
+    # Patrimônio realizado total = saldo atual + total já sacado.
+    # P&L real = (saldo + saque) − depósito.
+    #   maior  → verde (lucrando, mesmo que pouco)
+    #   igual  → âmbar (break-even, ±0.05% pra tolerância de float)
+    #   menor  → vermelho (perdendo, mesmo que pouco)
+    # Sem depósito conhecido → ciano (neutro)
+    patrimonio_total = saldo + saque
+    if deposito > 0:
+        diff_brl_saldo = patrimonio_total - deposito
+        diff_pct_saldo = diff_brl_saldo / deposito * 100
+        # Tolerância mínima pra absorver ruído de tick do BTC (centavos),
+        # caso contrário a cor pulsaria entre verde/vermelho a cada update.
+        if abs(diff_brl_saldo) < 0.01:
+            cor_saldo = AMBER
+        elif diff_pct_saldo > 0:
+            cor_saldo = GREEN
+        else:
+            cor_saldo = RED
+    else:
+        cor_saldo = CYAN
+        diff_pct_saldo = 0.0
+
     # Labels de cada coluna
     lbl_deposito = Text()
     lbl_deposito.append("◆ TOTAL DEPÓSITO", style=DIM)
+    if saque > 0 and not oculto:
+        lbl_deposito.append(f"\n  saque −R${saque:,.2f}".replace(",", "_").replace(".", ",").replace("_", "."), style=DIM)
 
     lbl_saldo = Text()
     lbl_saldo.append("◆ SALDO TOTAL", style=DIM)
+    if deposito > 0 and not oculto:
+        lbl_saldo.append(f"  {diff_pct_saldo:+.2f}%", style=cor_saldo)
 
     lbl_brl = Text()
     lbl_brl.append("◆ BRL LIVRE ", style=DIM)
@@ -927,9 +957,9 @@ def render_wallet(ctx: dict) -> Panel:
     lbl_lucro.append(ret_str, style=cor_lucro)
 
     # Big texts (ou tarja em modo oculto). TOTAL DEPÓSITO em magenta (capital
-    # injetado), distinto do saldo total atual.
-    deposito_big = tarja(MAGENTA) if oculto else big_text(deposito_str, largura_celula, MAGENTA)
-    saldo_big = tarja(CYAN)       if oculto else big_text(saldo_str, largura_celula, CYAN)
+    # injetado), SALDO TOTAL muda de cor conforme P&L vs depósito.
+    deposito_big = tarja(MAGENTA)   if oculto else big_text(deposito_str, largura_celula, MAGENTA)
+    saldo_big    = tarja(cor_saldo) if oculto else big_text(saldo_str,    largura_celula, cor_saldo)
     brl_big   = tarja(GREEN)      if oculto else big_text(brl_str,   largura_celula, GREEN)
     btc_big   = tarja(AMBER)      if oculto else big_text(btc_str,   largura_celula, AMBER)
     lucro_big = tarja(cor_lucro)  if oculto else big_text(lucro_str, largura_celula, cor_lucro)
@@ -1098,12 +1128,10 @@ def _bloco_compra(compra: dict, preco_atual: float, w: int, h: int) -> list[Text
         return s.center(n_chars)[:n_chars]
 
     if w == 7 and h == 3:
-        # médio: R$ valor + P&L
+        # médio: borda topo + P&L + borda baixo (compacto, sem valor BRL)
         interior = 5
-        brl_line = fmt_brl_compacto(brl_gasto, interior)
         return [
             Text("┏" + "━" * interior + "┓", style=estilo),
-            Text("┃" + brl_line + "┃", style=estilo),
             Text("┃" + f"{pnl_pct:+.1f}%".center(interior) + "┃", style=estilo),
             Text("┗" + "━" * interior + "┛", style=estilo),
         ]
@@ -1163,7 +1191,7 @@ def render_blocos_compras(ctx: dict) -> Panel:
     } for b in blocos_raw]
 
     largura_painel = ctx.get("widths", {}).get("blocos", 80)
-    altura_painel  = ctx.get("blocos_altura", 12)
+    altura_painel  = ctx.get("blocos_altura", 11)
     preco_atual    = ctx.get("preco", 0.0)
     util_h         = altura_painel - 2
 
@@ -1236,12 +1264,12 @@ def render_orderbook(ctx: dict) -> Panel:
     tbl.add_column(justify="right")
 
     # Asks de cima pra baixo (mais alto primeiro)
-    for p, q in reversed(book["asks"][:5]):
+    for p, q in reversed(book["asks"][:3]):
         tbl.add_row(Text(fmt_brl(p, 0), style=RED), Text(f"{q:.4f}", style=DIM))
     spread_brl = book["asks"][0][0] - book["bids"][0][0]
     spread_pct = spread_brl / book["bids"][0][0] * 100
     tbl.add_row(Text(f"  spread {spread_pct:.4f}% (R${spread_brl:.0f})", style=f"bold {AMBER}"), Text(""))
-    for p, q in book["bids"][:5]:
+    for p, q in book["bids"][:3]:
         tbl.add_row(Text(fmt_brl(p, 0), style=GREEN), Text(f"{q:.4f}", style=DIM))
 
     return Panel(tbl, title="[bold]◆ ORDER BOOK[/]", border_style=MAGENTA,
@@ -1264,24 +1292,29 @@ def render_streak(ctx: dict) -> Panel:
     txt = Text()
     if streak_tipo:
         txt.append(f"x {streak} ", style=f"bold {cor} on default")
-        txt.append(f"+{streak} {streak_tipo}\n\n", style=cor)
+        txt.append(f"+{streak} {streak_tipo}\n", style=cor)
     else:
-        txt.append("sem trades ainda\n\n", style=DIM)
+        txt.append("sem trades ainda\n", style=DIM)
 
     spark = colored_sparkline(equity, width=largura) if equity else Text("—" * largura, style=DIM)
     txt.append(spark)
-    txt.append("\n\n")
 
+    # Grid 4 colunas — label/valor lado a lado pra economizar altura.
     grid = Table.grid(expand=True, padding=(0, 1))
     grid.add_column(style=DIM); grid.add_column(justify="right")
-    grid.add_row("MELHOR",   Text(fmt_brl(melhor) if melhor else "—",
-                                  style=GREEN if melhor > 0 else DIM))
-    grid.add_row("PIOR",     Text(fmt_brl(pior) if pior else "—",
-                                  style=RED if pior < 0 else DIM))
+    grid.add_column(style=DIM); grid.add_column(justify="right")
+    grid.add_row(
+        "MELHOR", Text(fmt_brl(melhor) if melhor else "—",
+                       style=GREEN if melhor > 0 else DIM),
+        "PIOR",   Text(fmt_brl(pior) if pior else "—",
+                       style=RED if pior < 0 else DIM),
+    )
     if sinal:
-        grid.add_row("AÇÃO",   Text(sinal.acao, style=cor_acao(sinal.acao)))
-        grid.add_row("REGIME", Text(sinal.regime.replace("TENDENCIA_", ""),
-                                    style=cor_regime(sinal.regime)))
+        grid.add_row(
+            "AÇÃO",   Text(sinal.acao, style=cor_acao(sinal.acao)),
+            "REGIME", Text(sinal.regime.replace("TENDENCIA_", ""),
+                           style=cor_regime(sinal.regime)),
+        )
 
     return Panel(Group(txt, grid), title="[bold]◆ STREAK / PERFORMANCE[/]",
                  border_style=MAGENTA, box=box.HEAVY, padding=(0, 1))
@@ -1434,9 +1467,9 @@ def render_recent(ctx: dict) -> Panel:
                      title="[bold]◆ RECENT[/]", border_style=MAGENTA, box=box.HEAVY)
 
     # ── Scroll window ────────────────────────────────────────────────────────
-    # row3 mede 9 → painel = 9 linhas; borda(2) + cabeçalho(1) = 3 → 6 visíveis.
-    # Mantemos 5 visíveis pra dar uma folga e caber o indicador "▲ MORE".
-    VISIVEIS = 5
+    # row2 mede 11 → painel = 11 linhas; borda(2) + cabeçalho(1) = 3 → 8 visíveis.
+    # Mantemos 7 visíveis pra dar uma folga e caber o indicador "▲ MORE".
+    VISIVEIS = 7
     total = len(eventos)
     max_off = max(0, total - VISIVEIS)
     off = max(0, min(_ui_state.get("recent_scroll", 0), max_off))
@@ -2152,12 +2185,11 @@ def make_layout() -> Layout:
     layout = Layout()
     layout.split_column(
         Layout(name="header",   size=3),
-        Layout(name="wallet",   size=8),
-        Layout(name="row1",     size=12),  # chart + orderbook + streak
-        Layout(name="blocos",   size=12),  # full-width
-        Layout(name="row2",     size=9),   # analytics + signal (reduzido)
-        Layout(name="row3",     size=9),   # recent + cotas (reduzido)
-        Layout(name="log",      size=10),  # full-width
+        Layout(name="wallet",   size=7),
+        Layout(name="row1",     size=10),  # chart + orderbook + streak
+        Layout(name="blocos",   size=11),  # full-width (2 fileiras de 9×4)
+        Layout(name="row2",     size=11),  # analytics + signal + recent
+        Layout(name="log",      size=9),   # full-width
         Layout(name="footer",   size=3),
     )
     layout["row1"].split_row(
@@ -2166,13 +2198,9 @@ def make_layout() -> Layout:
         Layout(name="streak",    ratio=3),
     )
     layout["row2"].split_row(
-        Layout(name="analytics", ratio=1),
-        Layout(name="signal",    ratio=1),
-    )
-    # row3 agora só tem RECENT (painel de cotas foi removido).
-    # Mantém como sub-layout pra não quebrar caminhos antigos.
-    layout["row3"].split_row(
-        Layout(name="recent", ratio=1),
+        Layout(name="analytics", ratio=3),
+        Layout(name="signal",    ratio=3),
+        Layout(name="recent",    ratio=5),
     )
     return layout
 
@@ -2217,7 +2245,7 @@ def coletar(client: BinanceClient, console_ref: Optional[Console] = None) -> dic
     if console_ref is not None:
         ctx["widths"] = calcular_larguras(console_ref)
     # Altura do gráfico de preço (linhas verticais)
-    ctx["chart_altura"] = 6
+    ctx["chart_altura"] = 5
     # Sincroniza estado de hide com arquivo de flag (toggle externo)
     _sync_hide_from_file()
 
@@ -2321,19 +2349,26 @@ def coletar(client: BinanceClient, console_ref: Optional[Console] = None) -> dic
 
     ctx["lucro_realizado"] = sum(pnls)
 
-    # total_deposito: prefere o snapshot do WS (espelha o bot ao vivo); senão DB.
+    # total_deposito / total_saque: prefere o snapshot do WS (espelha o bot ao
+    # vivo); senão DB.
     estado_ws = _bot_ws.get("estado") if _bot_ws else None
-    if estado_ws and "total_deposito" in estado_ws:
-        try:
-            ctx["total_deposito"] = float(estado_ws["total_deposito"])
-        except (TypeError, ValueError):
-            ctx["total_deposito"] = float(estado.get("total_deposito", 0) or 0)
-    else:
-        ctx["total_deposito"] = float(estado.get("total_deposito", 0) or 0)
+
+    def _pega_estado(chave: str, default: float = 0.0) -> float:
+        if estado_ws and chave in estado_ws:
+            try:
+                return float(estado_ws[chave])
+            except (TypeError, ValueError):
+                pass
+        return float(estado.get(chave, default) or default)
+
+    ctx["total_deposito"] = _pega_estado("total_deposito")
+    ctx["total_saque"]    = _pega_estado("total_saque")
 
     # Retorno % agora é calculado sobre o capital REALMENTE depositado pelo
-    # usuário (marco zero + depósitos manuais), não sobre config.SALDO.
-    base_ret = ctx["total_deposito"] if ctx["total_deposito"] > 0 else config.SALDO
+    # usuário (líquido de saques: deposito − saque).
+    base_ret = ctx["total_deposito"] - ctx["total_saque"]
+    if base_ret <= 0:
+        base_ret = ctx["total_deposito"] if ctx["total_deposito"] > 0 else config.SALDO
     ctx["retorno_pct"] = (sum(pnls) / base_ret * 100) if base_ret else 0
     ctx["total_compras"] = resumo["total_compras"]
     ctx["total_vendas"] = resumo["total_vendas"]

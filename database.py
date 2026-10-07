@@ -181,6 +181,31 @@ def seed_total_deposito(valor: float) -> bool:
         return cur.rowcount > 0
 
 
+def seed_ultimo_deposito_ts(ts_ms: int) -> bool:
+    """Análogo a seed_total_deposito mas pra `ultimo_deposito_ts` — marco
+    inicial da reconciliação automática de depósitos. Tipicamente seeded com
+    `now_ms` no primeiro boot, pra que depósitos antigos (anteriores ao bot)
+    NÃO sejam re-importados (já contam no seed de total_deposito).
+    Idempotente: só insere se ainda não existe.
+    """
+    with _conn() as con:
+        cur = con.execute(
+            "INSERT OR IGNORE INTO estado (chave, valor) VALUES (?, ?)",
+            ("ultimo_deposito_ts", str(int(ts_ms))),
+        )
+        return cur.rowcount > 0
+
+
+def seed_ultimo_saque_ts(ts_ms: int) -> bool:
+    """Seed idempotente do cursor de saques. Idem semântica do de depósitos."""
+    with _conn() as con:
+        cur = con.execute(
+            "INSERT OR IGNORE INTO estado (chave, valor) VALUES (?, ?)",
+            ("ultimo_saque_ts", str(int(ts_ms))),
+        )
+        return cur.rowcount > 0
+
+
 def carregar_estado() -> Optional[dict]:
     """
     Lê o estado salvo do banco.
@@ -208,6 +233,15 @@ def carregar_estado() -> Optional[dict]:
         # Iniciado no primeiro boot com o saldo BRL atual da Binance; depois
         # cresce conforme o usuário registrar novos depósitos manualmente.
         "total_deposito":          float(raw.get("total_deposito", 0)),
+        # Maior `insertTime` (em ms) de depósito já reconciliado com a Binance.
+        # Próxima consulta usa startTime = ultimo_deposito_ts + 1 pra pegar só
+        # depósitos novos.
+        "ultimo_deposito_ts":      int(raw.get("ultimo_deposito_ts", 0) or 0),
+        # Soma de tudo que o usuário sacou da corretora (preenchido pela
+        # verificação automática contra /sapi/v1/capital/withdraw/history).
+        "total_saque":             float(raw.get("total_saque", 0) or 0),
+        # Cursor incremental análogo ao de depósitos.
+        "ultimo_saque_ts":         int(raw.get("ultimo_saque_ts", 0) or 0),
         # Gestão de saída avançada
         "preco_max_pos_entrada":   float(raw.get("preco_max_pos_entrada", 0)),
         "tp1_executado":           raw.get("tp1_executado", "False").lower() == "true",

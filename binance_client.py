@@ -349,6 +349,74 @@ class BinanceClient(ExchangeClient):
         )
         return {"btc": 0.0, "brl": 0.0, "real": False}
 
+    def historico_depositos(
+        self,
+        coin: Optional[str] = None,
+        startTime: Optional[int] = None,
+        endTime: Optional[int] = None,
+        status: Optional[int] = None,
+        limit: int = 1000,
+    ) -> list[dict]:
+        """
+        Lista depósitos do usuário via /sapi/v1/capital/deposit/hisrec.
+
+        - coin: filtra por asset (ex: 'BRL', 'BTC'). None = todos.
+        - startTime / endTime: timestamps em ms. Útil pra incremental.
+        - status: 0=pendente, 6=creditado sem saque, 1=success. None = todos.
+        - limit: máx 1000 (default Binance).
+
+        Retorna lista de dicts com: amount (str), coin, network, status (int),
+        address, txId, insertTime (ms), transferType, confirmTimes, walletType.
+        """
+        params: dict = {"limit": min(int(limit), 1000)}
+        if coin is not None:
+            params["coin"] = coin
+        if startTime is not None:
+            params["startTime"] = int(startTime)
+        if endTime is not None:
+            params["endTime"] = int(endTime)
+        if status is not None:
+            params["status"] = int(status)
+        try:
+            return self._get("/sapi/v1/capital/deposit/hisrec",
+                             params=params, auth=True)
+        except Exception as exc:
+            log.warning("historico_depositos falhou: %s", exc)
+            return []
+
+    def historico_saques(
+        self,
+        coin: Optional[str] = None,
+        startTime: Optional[int] = None,
+        endTime: Optional[int] = None,
+        status: Optional[int] = None,
+        limit: int = 1000,
+    ) -> list[dict]:
+        """
+        Lista saques via /sapi/v1/capital/withdraw/history.
+
+        ATENÇÃO: o campo `applyTime` vem como string ("2026-05-14 21:30:00"),
+        diferente de `insertTime` (depósitos, em ms). Quem consumir converte.
+
+        Status: 0=email enviado, 1=cancelado, 2=aguardando aprovação,
+        3=rejeitado, 4=processando, 5=falhou, 6=concluído. Default: todos.
+        """
+        params: dict = {"limit": min(int(limit), 1000)}
+        if coin is not None:
+            params["coin"] = coin
+        if startTime is not None:
+            params["startTime"] = int(startTime)
+        if endTime is not None:
+            params["endTime"] = int(endTime)
+        if status is not None:
+            params["status"] = int(status)
+        try:
+            return self._get("/sapi/v1/capital/withdraw/history",
+                             params=params, auth=True)
+        except Exception as exc:
+            log.warning("historico_saques falhou: %s", exc)
+            return []
+
     def listar_ordens(self, par: str = config.PAR) -> list[dict]:
         return self._get("/api/v3/openOrders", params={"symbol": par.upper()}, auth=True)
 

@@ -55,31 +55,54 @@ def _min_notional(cliente: ExchangeClient | None = None) -> float:
 
 
 # ── Canal de eventos do dashboard ─────────────────────────────────────────────
-# Buffer circular dos últimos eventos "inteligentes" do bot — só momentos
-# significativos (compra, venda, kill switch, reconciliação com ajuste, erros).
-# É o que o painel de log do dashboard consome via WS, NÃO o tail bruto do
-# criptobot.log — assim a UI fica curada e legível.
-_eventos_dashboard: deque = deque(maxlen=200)
+# Buffer circular dos eventos "inteligentes" do bot — momentos significativos
+# (compra, venda, kill switch, reconciliação com ajuste, erros). É o que o
+# painel de log do dashboard consome via WS, NÃO o tail bruto do criptobot.log
+# — assim a UI fica curada e legível.
+#
+# Cap de 5000 eventos: suficiente pra dias de auditoria sem fazer o broadcast
+# WS ficar pesado (cada evento publica a lista inteira; 5000 × ~150B = ~750KB
+# por broadcast, tranquilo em localhost).
+_eventos_dashboard: deque = deque(maxlen=5000)
+
+# Arquivo de auditoria PERSISTENTE (JSONL) — cada evento é appendado uma vez,
+# nunca rotacionado por aqui. Sobrevive a restart do bot. O dashboard pode
+# tailar quando o buffer in-memory for menor que o histórico desejado.
+EVENTOS_AUDIT_PATH = os.path.join(
+    os.path.dirname(os.path.abspath(__file__)), "criptobot-eventos.jsonl"
+)
 
 
 def _evento_dash(msg: str, nivel: str = "info", categoria: str = "sistema") -> None:
-    """Registra um evento legível pro dashboard E loga no arquivo no nível dado.
+    """Registra um evento legível pro dashboard, persiste em JSONL e publica
+    no WS.
 
     nivel:     info | success | warn | error | critical
     categoria: sistema | trade | analise | alerta | config
     """
     ev = {
-        "ts":        datetime.now().strftime("%H:%M:%S"),
+        "ts":        datetime.now().strftime("%Y-%m-%dT%H:%M:%S"),
         "nivel":     nivel,
         "categoria": categoria,
         "msg":       msg,
     }
     _eventos_dashboard.append(ev)
-    # Publica a lista inteira — barata em localhost e new clients pegam
-    # automaticamente o histórico via snapshot.
+
+    # Persistência em JSONL — append-only, durável pra auditoria
+    try:
+        with open(EVENTOS_AUDIT_PATH, "a", encoding="utf-8") as f:
+            f.write(json.dumps(ev, ensure_ascii=False) + "\n")
+    except Exception:
+        pass  # falha silenciosa — não derruba o bot por causa de log
+
+    # Broadcast pro dashboard ao vivo (lista inteira do buffer). Convertemos
+    # o ts ISO em HH:MM:SS — formato esperado pelo render do painel de log.
     if getattr(config, "BOT_WS_SERVIDOR", False):
         try:
-            ws_pub.publicar("eventos", list(_eventos_dashboard))
+            ws_pub.publicar("eventos", [
+                {**e, "ts": e["ts"].split("T")[1][:8] if "T" in e["ts"] else e["ts"]}
+                for e in _eventos_dashboard
+            ])
         except Exception:
             pass
 
@@ -99,9 +122,15 @@ estado = {
     "tp1_executado":         False,
     "trailing_ativo":        False,
     # Soma de tudo que o usuário depositou na corretora desde o "marco zero"
-    # (1ª execução com DB vazio). Cresce com depósitos manuais futuros via
-    # `db.salvar_estado({"total_deposito": novo_valor})`.
+    # (1ª execução com DB vazio). Cresce automaticamente via verificação
+    # periódica da API de depósitos da Binance (ver _verificar_depositos_novos).
     "total_deposito":        0.0,
+    # Maior insertTime (ms) de depósito já reconciliado — usado como cursor
+    # incremental na próxima consulta à Binance.
+    "ultimo_deposito_ts":    0,
+    # Saques: análogos a depósitos.
+    "total_saque":           0.0,
+    "ultimo_saque_ts":       0,
 }
 
 
@@ -1219,6 +1248,167 @@ def _comando_dashboard(cmd: str, payload: dict) -> None:
     log.warning("Comando WS desconhecido: %s", cmd)
 
 
+def _parse_apply_time(v) -> int:
+    """Binance retorna `applyTime` em saques como string ("YYYY-MM-DD HH:MM:SS")
+    OU em ms. Devolve ms (int). Best-effort — retorna 0 em parse error.
+    """
+    if v is None:
+        return 0
+    if isinstance(v, (int, float)):
+        return int(v)
+    try:
+        # tenta como ms numérico em string
+        return int(float(v))
+    except (TypeError, ValueError):
+        pass
+    try:
+        # formato "YYYY-MM-DD HH:MM:SS"
+        dt = datetime.strptime(str(v), "%Y-%m-%d %H:%M:%S")
+        return int(dt.timestamp() * 1000)
+    except Exception:
+        return 0
+
+
+def _verificar_saques_novos(cliente: ExchangeClient) -> int:
+    """
+    Consulta a Binance por novos saques BRL e soma em `total_saque`.
+
+    Mesma mecânica de `_verificar_depositos_novos`, com 2 diferenças:
+      - status filtrado pra 6 (concluído — saque já saiu da conta);
+      - `applyTime` vem como string, convertida via `_parse_apply_time`.
+
+    Retorna número de saques NOVOS processados.
+    """
+    if config.EXCHANGE != "binance":
+        return 0
+    if not hasattr(cliente, "historico_saques"):
+        return 0
+    if config.MODO_SIMULACAO:
+        return 0
+
+    ultimo_ts = int(estado.get("ultimo_saque_ts", 0) or 0)
+    try:
+        saques = cliente.historico_saques(
+            coin="BRL",
+            startTime=ultimo_ts + 1 if ultimo_ts > 0 else None,
+            status=6,   # 6 = concluído
+            limit=1000,
+        )
+    except Exception as exc:
+        log.warning("Falha ao consultar histórico de saques: %s", exc)
+        return 0
+
+    if not saques:
+        return 0
+
+    # Normaliza applyTime → ms e ordena
+    for s in saques:
+        s["_ts_ms"] = _parse_apply_time(s.get("applyTime"))
+    saques.sort(key=lambda s: s["_ts_ms"])
+
+    novos = 0
+    total_adicionado = 0.0
+    novo_ultimo_ts = ultimo_ts
+    for s in saques:
+        try:
+            amount = float(s.get("amount", 0))
+            taxa = float(s.get("transactionFee", 0) or 0)
+            tx = s.get("txId", "?")
+            ts_ms = s["_ts_ms"]
+        except (TypeError, ValueError):
+            continue
+        if amount <= 0 or ts_ms <= ultimo_ts:
+            continue
+        # Total "saído da conta" = amount + transactionFee
+        saida = amount + taxa
+        estado["total_saque"] = float(estado.get("total_saque", 0) or 0) + saida
+        novo_ultimo_ts = max(novo_ultimo_ts, ts_ms)
+        novos += 1
+        total_adicionado += saida
+        log.info("💸 Saque detectado: -R$%.2f (taxa R$%.2f, txId=%s, ts=%d)",
+                 amount, taxa, str(tx)[:16], ts_ms)
+        _evento_dash(
+            f"Saque detectado · -R${saida:,.2f} (incl. taxa R${taxa:.2f}) · "
+            f"total_saque agora R${estado['total_saque']:,.2f}",
+            nivel="warn", categoria="sistema",
+        )
+
+    if novos > 0:
+        estado["ultimo_saque_ts"] = novo_ultimo_ts
+        _persistir()
+        log.info("💸 %d saque(s) somado(s) · -R$%.2f no total_saque",
+                 novos, total_adicionado)
+    return novos
+
+
+def _verificar_depositos_novos(cliente: ExchangeClient) -> int:
+    """
+    Consulta a Binance por novos depósitos BRL e soma em `total_deposito`.
+
+    Usa `estado['ultimo_deposito_ts']` como cursor incremental — só pega
+    depósitos com `insertTime > ultimo_deposito_ts`. Cada um é registrado
+    como evento curado no dashboard.
+
+    Retorna número de depósitos NOVOS processados.
+    """
+    if config.EXCHANGE != "binance":
+        return 0   # outras exchanges não implementadas ainda
+    if not hasattr(cliente, "historico_depositos"):
+        return 0
+    if config.MODO_SIMULACAO:
+        return 0
+
+    ultimo_ts = int(estado.get("ultimo_deposito_ts", 0) or 0)
+    try:
+        # +1 pra não re-importar o último já processado
+        depositos = cliente.historico_depositos(
+            coin="BRL",
+            startTime=ultimo_ts + 1 if ultimo_ts > 0 else None,
+            status=1,   # só sucesso
+            limit=1000,
+        )
+    except Exception as exc:
+        log.warning("Falha ao consultar histórico de depósitos: %s", exc)
+        return 0
+
+    if not depositos:
+        return 0
+
+    # Ordena por insertTime ascendente pra processar em ordem
+    depositos.sort(key=lambda d: int(d.get("insertTime", 0)))
+
+    novos = 0
+    total_adicionado = 0.0
+    novo_ultimo_ts = ultimo_ts
+    for d in depositos:
+        try:
+            amount = float(d.get("amount", 0))
+            inserted = int(d.get("insertTime", 0))
+            tx = d.get("txId", "?")
+        except (TypeError, ValueError):
+            continue
+        if amount <= 0 or inserted <= ultimo_ts:
+            continue
+        estado["total_deposito"] = float(estado.get("total_deposito", 0) or 0) + amount
+        novo_ultimo_ts = max(novo_ultimo_ts, inserted)
+        novos += 1
+        total_adicionado += amount
+        log.info("💵 Depósito detectado: +R$%.2f (txId=%s, ts=%d)",
+                 amount, str(tx)[:16], inserted)
+        _evento_dash(
+            f"Depósito detectado · +R${amount:,.2f} · "
+            f"total_deposito agora R${estado['total_deposito']:,.2f}",
+            nivel="success", categoria="sistema",
+        )
+
+    if novos > 0:
+        estado["ultimo_deposito_ts"] = novo_ultimo_ts
+        _persistir()
+        log.info("💵 %d depósito(s) somado(s) · +R$%.2f no total_deposito",
+                 novos, total_adicionado)
+    return novos
+
+
 def _publicar_estado_ws():
     """Empurra snapshot do estado interno pro WS (dashboard consome)."""
     if not config.BOT_WS_SERVIDOR:
@@ -1239,6 +1429,7 @@ def _publicar_estado_ws():
         "trailing_ativo":        estado.get("trailing_ativo", False),
         "saldo_total":           config.SALDO,
         "total_deposito":        estado.get("total_deposito", 0.0),
+        "total_saque":           estado.get("total_saque", 0.0),
         "kill_switch_acionado":  estado.get("kill_switch_acionado", False),
         "kill_switch_motivo":    estado.get("kill_switch_motivo"),
         "compras_bloqueadas":    estado.get("compras_bloqueadas", False),
@@ -1322,6 +1513,19 @@ def _ciclo(cliente: ExchangeClient):
                     )
         except Exception as exc:
             log.debug("Falha ao limpar dust periódico: %s", exc)
+
+    # Verificação periódica de depósitos E saques na Binance — incremental
+    # (startTime = ultimo_*_ts + 1).
+    if config.VERIFICAR_DEPOSITOS_CADA_N_CICLOS > 0 and \
+       estado["ciclo"] % config.VERIFICAR_DEPOSITOS_CADA_N_CICLOS == 0:
+        try:
+            _verificar_depositos_novos(cliente)
+        except Exception as exc:
+            log.debug("Verificação periódica de depósitos falhou: %s", exc)
+        try:
+            _verificar_saques_novos(cliente)
+        except Exception as exc:
+            log.debug("Verificação periódica de saques falhou: %s", exc)
 
     try:
         candles = cliente.candles()
@@ -1674,8 +1878,30 @@ def main():
                 f"Marco zero · total_deposito = R${brl_inicial:,.2f}",
                 nivel="info", categoria="sistema",
             )
+        # Marco zero pros cursores de auto-detecção (depósitos E saques).
+        # Idempotente — só efetua na 1ª vez. Operações anteriores ao marco
+        # NÃO são re-importadas (depósitos antigos já contam no seed acima;
+        # saques antigos não importam porque o saldo atual já reflete eles).
+        agora_ms = int(time.time() * 1000)
+        if db.seed_ultimo_deposito_ts(agora_ms):
+            estado["ultimo_deposito_ts"] = agora_ms
+            log.info("💵 Marco zero do cursor de depósitos = %d ms", agora_ms)
+        if db.seed_ultimo_saque_ts(agora_ms):
+            estado["ultimo_saque_ts"] = agora_ms
+            log.info("💸 Marco zero do cursor de saques = %d ms", agora_ms)
     except Exception as exc:
-        log.warning("Falha ao seed total_deposito: %s", exc)
+        log.warning("Falha ao seed total_deposito / cursores: %s", exc)
+
+    # Verificação imediata de depósitos E saques — pega qualquer movimento
+    # que aconteceu enquanto o bot estava parado.
+    try:
+        _verificar_depositos_novos(cliente)
+    except Exception as exc:
+        log.warning("Verificação inicial de depósitos falhou: %s", exc)
+    try:
+        _verificar_saques_novos(cliente)
+    except Exception as exc:
+        log.warning("Verificação inicial de saques falhou: %s", exc)
 
     # Limpa blocos "poeira" (resto < min_notional) deixados por splits antigos
     # — esses blocos não conseguem ser vendidos individualmente e bloqueiam o
